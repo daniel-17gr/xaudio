@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Xaudio — One-command Linux laptop speaker tuning & Bluetooth A2DP audio fix."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_DIR = Path(__file__).resolve().parent
+PRESETS_SRC = REPO_DIR / "presets"
+WP_RULE_SRC = REPO_DIR / "wireplumber" / "51-bluetooth-keep-a2dp.lua"
+
+PRESET_MAP = {
+    "balanced": "Laptop-Speakers-Balanced",
+    "warm": "Laptop-Speakers-Warm-Bass",
+    "flat": "Flat-Headphones",
+}
+
+
+def run_cmd(args: list[str], check: bool = False) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=check
+        )
+        return proc.returncode, proc.stdout.strip()
+    except FileNotFoundError:
+        return 127, f"Command not found: {args[0]}"
+    except subprocess.CalledProcessError as e:
+        return e.returncode, (e.stdout or "").strip()
+
+
+def detect_easyeffects_dirs() -> tuple[Path, list[str]]:
+    """Return (config_dir, cli_prefix) supporting both native apt and Flatpak EasyEffects."""
+    flatpak_cfg = Path.home() / ".var" / "app" / "com.github.wwmm.easyeffects" / "config" / "easyeffects"
+    native_cfg = Path.home() / ".config" / "easyeffects"
+    if shutil.which("easyeffects"):
+        return native_cfg, ["easyeffects"]
+    rc, out = run_cmd(["flatpak", "info", "com.github.wwmm.easyeffects"])
+    if rc == 0:
+        return flatpak_cfg, ["flatpak", "run", "com.github.wwmm.easyeffects"]
+    return native_cfg, ["easyeffects"]
+
+
+def parse_pactl_sinks() -> list[dict]:
+    rc, out = run_cmd(["pactl", "list", "sinks"])
+    if rc != 0:
+        return []
+    sinks = []
+    cur: dict | None = None
+    for line in out.splitlines():
+        if line.startswith("Sink #"):
+            if cur:
+                sinks.append(cur)
+            cur = {"ports": []}
+        elif cur is not None:
+            s = line.strip()
+            if s.startswith("Name:"):
+                cur["name"] = s.split(":", 1)[1].strip()
+            elif s.startswith("Description:"):
+                cur["description"] = s.split(":", 1)[1].strip()
+            elif s.startswith("Sample Specification:"):
+                cur["sample_spec"] = s.split(":", 1)[1].strip()
+            elif s.startswith("Active Port:"):
+                cur["active_port"] = s.split(":", 1)[1].strip()
+            elif s.startswith("Volume:"):
+                cur["volume"] = s.split(":", 1)[1].strip()
+            elif re.match(r"^[a-zA-Z0-9._-]+: .*\(type:", s):
+                port_name = s.split(":", 1)[0].strip()
+                cur["ports"].append(port_name)
+    if cur:
+        sinks.append(cur)
+    return sinks
+
+
+def parse_bluetooth_cards() -> list[dict]:
+    rc, out = run_cmd(["pactl", "list", "cards"])
+    if rc != 0:
+        return []
+    cards = []
+    cur: dict | None = None
+    in_profiles = False
+    for line in out.splitlines():
+        if line.startswith("Card #"):
+            if cur and cur.get("name", "").startswith("bluez_card."):
+                cards.append(cur)
+            cur = {"profiles": []}
+            in_profiles = False
+        elif cur is not None:
+            s = line.strip()
+            if s.startswith("Name:"):
+                cur["name"] = s.split(":", 1)[1].strip()
+            elif s.startswith("device.description ="):
+                cur["description"] = s.split("=", 1)[1].strip().strip('"')
+            elif s.startswith("Profiles:"):
+                in_profiles = True
+            elif s.startswith("Active Profile:"):
+                in_profiles = False
+                cur["active_profile"] = s.split(":", 1)[1].strip()
+            elif s.startswith("Ports:"):
+                in_profiles = False
+            elif in_profiles and ":" in s and "available: yes" in s:
+                prof = s.split(":", 1)[0].strip()
+                cur["profiles"].append(prof)
+    if cur and cur.get("name", "").startswith("bluez_card."):
+        cards.append(cur)
+    return cards
+
+
+def find_internal_mic() -> str | None:
+    rc, out = run_cmd(["pactl", "list", "short", "sources"])
+    if rc != 0:
+        return None
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            name = parts[1]
+            if name.startswith("alsa_input.") and ".monitor" not in name:
+                return name
+    return None
+
+
+def write_autoload_rules(ee_cfg: Path, speaker_preset: str = "Laptop-Speakers-Balanced") -> int:
+    autoload_dir = ee_cfg / "autoload" / "output"
+    autoload_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for sink in parse_pactl_sinks():
+        name = sink.get("name", "")
+        desc = sink.get("description", name)
+        ports = sink.get("ports", [])
+
+        if name.startswith("alsa_output.") and "analog" in name:
+            for port in ports:
+                if "speaker" in port:
+                    rule = {
+                        "device": name,
+                        "device-description": desc,
+                        "device-profile": port,
+                        "preset-name": speaker_preset,
+                    }
+                    (autoload_dir / f"{name}:{port}.json").write_text(
+                        json.dumps(rule, indent=4) + "\n", encoding="utf-8"
+                    )
+                    count += 1
+                elif "headphone" in port:
+                    rule = {
+                        "device": name,
+                        "device-description": desc,
+                        "device-profile": port,
+                        "preset-name": "Flat-Headphones",
+                    }
+                    (autoload_dir / f"{name}:{port}.json").write_text(
+                        json.dumps(rule, indent=4) + "\n", encoding="utf-8"
+                    )
+                    count += 1
+
+        elif name.startswith("bluez_output."):
+            port = sink.get("active_port") or "headset-output"
+            if port == "headset-hf-output":
+                port = "headset-output"
+            rule = {
+                "device": name,
+                "device-description": desc,
+                "device-profile": port,
+                "preset-name": "Flat-Headphones",
+            }
+            (autoload_dir / f"{name}:{port}.json").write_text(
+                json.dumps(rule, indent=4) + "\n", encoding="utf-8"
+            )
+            count += 1
+    return count
+
+
+def install_wireplumber_rule() -> Path:
+    wp_dir = Path.home() / ".config" / "wireplumber" / "policy.lua.d"
+    wp_dir.mkdir(parents=True, exist_ok=True)
+    dst = wp_dir / WP_RULE_SRC.name
+    shutil.copy2(WP_RULE_SRC, dst)
+    return dst
+
+
+def cmd_bt_fix() -> int:
+    cards = parse_bluetooth_cards()
+    mic = find_internal_mic()
+    if mic:
+        run_cmd(["pactl", "set-default-source", mic])
+        print(f"Default mic set to built-in input: {mic}")
+
+    if not cards:
+        print("No Bluetooth audio cards currently connected.")
+        return 0
+
+    preferred = [
+        "a2dp-sink-ldac",
+        "a2dp-sink-aptx_hd",
+        "a2dp-sink-aptx",
+        "a2dp-sink-aac",
+        "a2dp-sink-sbc_xq",
+        "a2dp-sink",
+    ]
+    for card in cards:
+        name = card["name"]
+        desc = card.get("description", name)
+        avail = card.get("profiles", [])
+        chosen = next((p for p in preferred if p in avail), None)
+        if chosen:
+            rc, out = run_cmd(["pactl", "set-card-profile", name, chosen])
+            if rc == 0:
+                print(f"Switched '{desc}' to High-Fidelity Stereo ({chosen})")
+            else:
+                print(f"Could not switch '{desc}': {out}")
+        else:
+            print(f"No A2DP profile available for '{desc}' (available: {avail})")
+
+    ee_cfg, ee_cli = detect_easyeffects_dirs()
+    write_autoload_rules(ee_cfg)
+    run_cmd(ee_cli + ["-l", "Flat-Headphones"])
+    return 0
+
+
+def cmd_preset(key: str) -> int:
+    preset = PRESET_MAP.get(key.lower(), key)
+    ee_cfg, ee_cli = detect_easyeffects_dirs()
+    if not (ee_cfg / "output" / f"{preset}.json").exists():
+        print(f"Preset not found: {preset}")
+        print(f"Available shortcuts: {', '.join(PRESET_MAP.keys())}")
+        return 1
+    run_cmd(ee_cli + ["-b", "2"])
+    rc, out = run_cmd(ee_cli + ["-l", preset])
+    if rc == 0:
+        print(f"Loaded EasyEffects preset: {preset}")
+        return 0
+    print(f"Failed to load preset ({rc}): {out}")
+    return rc
+
+
+def cmd_apply() -> int:
+    ee_cfg, ee_cli = detect_easyeffects_dirs()
+    out_dir = ee_cfg / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Install EasyEffects presets
+    for src in sorted(PRESETS_SRC.glob("*.json")):
+        shutil.copy2(src, out_dir / src.name)
+    print(f"Installed presets into {out_dir}")
+
+    # 2. Install WirePlumber A2DP lock rule & reload WirePlumber
+    wp_dst = install_wireplumber_rule()
+    print(f"Installed WirePlumber Bluetooth A2DP rule: {wp_dst}")
+    run_cmd(["systemctl", "--user", "restart", "wireplumber"])
+
+    # 3. Auto-detect sinks and create EasyEffects autoloading rules
+    n_rules = write_autoload_rules(ee_cfg)
+    print(f"Configured {n_rules} automatic device-switching rule(s)")
+
+    # 4. Enable EasyEffects background autostart
+    autostart_dir = Path.home() / ".config" / "autostart"
+    autostart_dir.mkdir(parents=True, exist_ok=True)
+    exec_cmd = " ".join(ee_cli + ["--gapplication-service"])
+    (autostart_dir / "easyeffects-service.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Name=Easy Effects\n"
+        "Comment=Easy Effects Background Service\n"
+        f"Exec={exec_cmd}\n"
+        "Icon=com.github.wwmm.easyeffects\n"
+        "StartupNotify=false\n"
+        "Terminal=false\n"
+        "Type=Application\n",
+        encoding="utf-8",
+    )
+
+    # 5. Apply right preset for currently active output
+    rc, def_sink = run_cmd(["pactl", "get-default-sink"])
+    if rc == 0 and def_sink.startswith("bluez_output."):
+        cmd_bt_fix()
+    else:
+        run_cmd(ee_cli + ["-b", "2"])
+        run_cmd(ee_cli + ["-l", "Laptop-Speakers-Balanced"])
+        print("Activated preset: Laptop-Speakers-Balanced")
+
+    return 0
+
+
+def cmd_status() -> int:
+    _, def_sink = run_cmd(["pactl", "get-default-sink"])
+    _, def_src = run_cmd(["pactl", "get-default-source"])
+    print(f"Default Output : {def_sink or 'unknown'}")
+    print(f"Default Input  : {def_src or 'unknown'}")
+    print()
+
+    sinks = parse_pactl_sinks()
+    print("Output Sinks:")
+    for s in sinks:
+        name = s.get("name", "")
+        mark = "*" if name == def_sink else " "
+        print(
+            f" {mark} {s.get('description', name)} [{s.get('sample_spec', '?')}] "
+            f"port={s.get('active_port', '-')}"
+        )
+
+    bt = parse_bluetooth_cards()
+    if bt:
+        print("\nBluetooth Cards:")
+        for c in bt:
+            print(f" - {c.get('description', c['name'])}: {c.get('active_profile', '?')}")
+
+    ee_cfg, ee_cli = detect_easyeffects_dirs()
+    rc, presets = run_cmd(ee_cli + ["-p"])
+    if rc == 0 and presets:
+        print(f"\nEasyEffects ({ee_cfg}):")
+        for line in presets.splitlines():
+            if line.strip():
+                print(f"   {line}")
+    return 0
+
+
+def print_help():
+    print(
+        "Xaudio — Linux laptop speaker tuning & Bluetooth A2DP stereo fix\n\n"
+        "Usage:\n"
+        "  xaudio status                     Show active sinks, Bluetooth profile, and presets\n"
+        "  xaudio apply                      Install presets, device autoloading, and A2DP fix\n"
+        "  xaudio bt-fix                     Switch connected Bluetooth headphones to A2DP stereo\n"
+        "  xaudio preset balanced|warm|flat  Switch EasyEffects output preset immediately\n"
+    )
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print_help()
+        return 0
+    cmd = args[0]
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "apply":
+        return cmd_apply()
+    if cmd == "bt-fix":
+        return cmd_bt_fix()
+    if cmd == "preset" and len(args) >= 2:
+        return cmd_preset(args[1])
+    print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
