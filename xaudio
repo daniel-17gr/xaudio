@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -251,6 +252,11 @@ def cmd_apply() -> int:
     wp_dst = install_wireplumber_rule()
     print(f"Installed WirePlumber Bluetooth A2DP rule: {wp_dst}")
     run_cmd(["systemctl", "--user", "restart", "wireplumber"])
+    # Wait for PipeWire/WirePlumber to re-register ALSA and Bluetooth sinks
+    for _ in range(10):
+        time.sleep(0.5)
+        if any(s.get("name", "").startswith(("alsa_output.", "bluez_output.")) for s in parse_pactl_sinks()):
+            break
 
     # 3. Auto-detect sinks and create EasyEffects autoloading rules
     n_rules = write_autoload_rules(ee_cfg)
